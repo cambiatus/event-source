@@ -26,7 +26,7 @@ Event broker: polls an EOS/EOSIO blockchain node and writes action data to Postg
 **Key files:**
 - `src/app.js` — wires up reader → handler → watcher; also starts a health-check HTTP server on `config.http.port`
 - `src/updaters.js` — registry: maps `"contract::action"` strings to handler functions; `config.blockchain.contract.community` = `cambiatus.cm`, `.token` = `cambiatus.tk`
-- `src/updaters/community.js` — all community contract handlers (create/update community, netlink, sales, objectives, actions, claims, roles)
+- `src/updaters/community.js` — all community contract handlers (create/update community, netlink, objectives, actions, claims, roles)
 - `src/updaters/token.js` — token contract handlers (create/update token, transfer, issue, retire, setExpiry)
 - `src/eos_helper.js` — parses EOS asset strings (`"10.0000 SYM"`) into `[amount, symbol]`; symbol format is `"4,SYM"` (precision,ticker)
 - `src/logging.js` — wraps Sentry; `logError(msg, err)` captures to Sentry, `logExit(err)` terminates process

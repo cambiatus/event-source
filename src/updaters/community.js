@@ -8,70 +8,6 @@ const { resolveClaimId, resolveCreatedActionId, resolveCreatedObjectiveId, Resol
 const { toUTC } = require('../dates')
 const claimMirror = require('../claim_mirror')
 
-// S5a-es (plan §9): an Elm purchase of a batch offer takes its units from the live batch
-// through the backend's frozen DB function. Transient database errors are retried; anything
-// else fails soft (order recorded unassigned) so a draw problem never halts the indexer.
-const DRAW_TRANSIENT_CODES = ['40P01', '40001', '55P03']
-const DRAW_MAX_RETRIES = 3
-const DRAW_RETRY_DELAY_MS = 50
-
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
-// Startup check, re-run after every draw error: the draw function and the
-// order_items.draw_outcome column must exist (massive reads the schema once at startup and
-// rejects unknown columns). The hourly cron greps the log for 'S5 draw function missing';
-// indexing carries on regardless.
-async function checkDrawFunction (db) {
-  try {
-    const row = await db.instance.one(
-      `SELECT to_regprocedure('public.shop_draw_from_batch(bigint,integer,timestamp)') IS NOT NULL AS has_function,
-              EXISTS (SELECT 1 FROM information_schema.columns
-                       WHERE table_schema = 'public' AND table_name = 'order_items'
-                         AND column_name = 'draw_outcome') AS has_column`
-    )
-    if (!row.has_function || !row.has_column) {
-      console.error(`S5 draw function missing (function: ${row.has_function}, order_items.draw_outcome: ${row.has_column})`)
-      return false
-    }
-    return true
-  } catch (e) {
-    logError('S5 draw function check failed', e)
-    return false
-  }
-}
-
-// Draw `units` from the batch live at `at` (the block's time, never the wall clock).
-// Each attempt is a savepoint (a nested pg-promise transaction), so a failed draw rolls
-// back only itself and the outer transaction carries on.
-// Resolves { batchId, outcome } with outcome 'drawn' | 'no_fit' | 'error'.
-async function drawFromBatch (tx, productId, units, at) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const row = await tx.instance.tx(async sp => {
-        const { previous } = await sp.one(`SELECT current_setting('lock_timeout') AS previous`)
-        await sp.none(`SET LOCAL lock_timeout = '2s'`)
-        const drawn = await sp.oneOrNone(
-          'SELECT public.shop_draw_from_batch($1, $2, $3) AS batch_id',
-          [productId, units, at]
-        )
-        // SET LOCAL outlives a released savepoint; put the caller's timeout back.
-        await sp.one(`SELECT set_config('lock_timeout', $1, true)`, [previous])
-        return drawn
-      })
-      const batchId = row && row.batch_id != null ? row.batch_id : null
-      return { batchId, outcome: batchId === null ? 'no_fit' : 'drawn' }
-    } catch (e) {
-      if (DRAW_TRANSIENT_CODES.includes(e.code) && attempt < DRAW_MAX_RETRIES) {
-        await sleep(DRAW_RETRY_DELAY_MS)
-        continue
-      }
-      logError('S5 draw failed; order recorded unassigned', e)
-      await checkDrawFunction(tx)
-      return { batchId: null, outcome: 'error' }
-    }
-  }
-}
-
 async function createCommunity (db, payload, blockInfo) {
   console.log(`Cambiatus >>> Create Community`, blockInfo.blockNumber)
 
@@ -289,115 +225,6 @@ async function netlink (db, payload, blockInfo, context) {
     created_tx: payload.transactionId,
     inserted_at: toUTC(new Date()),
     updated_at: toUTC(new Date())
-  })
-}
-
-async function transferSale (db, payload, blockInfo, context) {
-  console.log(`Cambiatus >>> New Transfer Sale`, blockInfo.blockNumber)
-
-  const transaction = async tx => {
-    const [amount] = parseToken(payload.data.quantity)
-    const symbol = getSymbolFromAsset(payload.data.quantity)
-
-    // Idempotency: a re-indexed block must not duplicate this order (and must not
-    // decrement product stock twice). Bail out before touching units if an order for
-    // this tx already exists. Keyed on (created_tx, from_id, product_id) — a re-indexed
-    // copy is byte-identical, and a single buyer can't legitimately purchase the same
-    // product twice in one tx, so this collapses true duplicates without dropping real
-    // orders. Enforced at the DB level by orders_dedup_idx (backend migration).
-    const existing = await tx.orders.count({
-      created_tx: payload.transactionId,
-      from_id: payload.data.from,
-      product_id: payload.data.sale_id
-    })
-    if (Number(existing) > 0) return
-
-    const whereArg = { id: payload.data.sale_id }
-
-    // Find sale. Deleted offers are still found: a purchase signed just as the seller
-    // deleted the offer is recorded like any other. A product that truly doesn't exist
-    // is a ResolveError (skipped, paged, re-indexable) rather than a crash loop.
-    const sale = await tx.products.findOne(whereArg)
-    if (sale === null) {
-      throw new ResolveError(`transfersale: product ${payload.data.sale_id} not found`)
-    }
-
-    const quantity = parseInt(payload.data.units) || 1
-
-    // Batch offers draw from the live batch at the block's time (a batch offer has
-    // track_stock false, so the units decrement below is skipped). The replay guard above
-    // already ran, so re-indexing a block never draws twice.
-    const draw = sale.availability === 'batches'
-      ? await drawFromBatch(tx, sale.id, quantity, toUTC(blockInfo.timestamp))
-      : null
-
-    if (sale.track_stock) {
-      const newUnits = sale.units - parseInt(payload.data.units)
-
-      // Update sale units
-      const updateData = {
-        units: (newUnits <= 0) ? 0 : newUnits
-      }
-
-      await tx.products.update(whereArg, updateData)
-    }
-
-    // Insert new order
-    const insertData = {
-      product_id: sale.id,
-      from_id: payload.data.from,
-      to_id: payload.data.to,
-      amount: amount,
-      units: payload.data.units,
-      community_id: symbol,
-      status: 'completed',
-      origin: 'chain_legacy',
-      total_token: amount,
-      created_block: blockInfo.blockNumber,
-      created_tx: payload.transactionId,
-      created_at: toUTC(blockInfo.timestamp),
-      created_eos_account: payload.authorization[0].actor,
-      inserted_at: toUTC(blockInfo.timestamp),
-      updated_at: toUTC(blockInfo.timestamp)
-    }
-
-    const order = await tx.orders.insert(insertData)
-
-    // Write the matching line item. Kept inside the same guarded path so a
-    // replay that hits orders_dedup_idx above never reaches this insert.
-    const item = {
-      order_id: order.id,
-      product_id: sale.id,
-      quantity: quantity,
-      unit_price_token: amount / Math.max(quantity, 1),
-      title_snapshot: sale.title,
-      inserted_at: toUTC(blockInfo.timestamp),
-      updated_at: toUTC(blockInfo.timestamp)
-    }
-    // Only batch offers carry the new keys; every other insert is exactly as before.
-    if (draw !== null) {
-      item.batch_id = draw.batchId
-      item.draw_outcome = draw.outcome
-    }
-    await tx.order_items.insert(item)
-  }
-
-  // Return the transaction so ledgered() can await it. Without the return the updater
-  // was fire-and-forget: the block transaction could commit (claiming the action's
-  // global_seq in _processed_actions) while this inner work was still running, and a
-  // failure there would then be skipped by every future reindex — the "claimed ledger
-  // row without applied writes" mode the reindex runbook warns about.
-  //
-  // Log AND rethrow. Awaiting a promise that a .catch() has already turned back into a
-  // success would fix only half of that: ledgered would see the updater resolve, keep
-  // the _processed_actions row it just claimed, and the order would still be recorded
-  // as applied while none of its writes landed. Rethrowing propagates through
-  // ledgered's non-ResolveError branch → block rollback (the ledger row goes with it)
-  // → the pre-existing loud exit, so the action stays unprocessed and a restart or
-  // reindex re-runs it.
-  return db.withTransaction(transaction).catch(e => {
-    logError('Something went wrong while transferring sale', e)
-    throw e
   })
 }
 
@@ -1091,14 +918,12 @@ async function assignRole (db, payload, blockInfo, _context) {
 }
 
 module.exports = {
-  checkDrawFunction,
   createCommunity,
   updateCommunity,
   netlink,
   upsertObjective,
   upsertAction,
   reward,
-  transferSale,
   verifyClaim,
   cancelClaim,
   claimAction,

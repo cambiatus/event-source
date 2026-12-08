@@ -5,7 +5,6 @@ const {
   createCommunity,
   updateCommunity,
   netlink,
-  transferSale,
   upsertObjective,
   upsertAction,
   reward,
@@ -119,10 +118,6 @@ const updaters = [
   {
     actionType: `${config.blockchain.contract.community}::reward`,
     updater: reward
-  },
-  {
-    actionType: `${config.blockchain.contract.community}::transfersale`,
-    updater: transferSale
   },
   {
     actionType: `${config.blockchain.contract.community}::verifyclaim`,
