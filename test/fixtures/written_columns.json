@@ -1,11 +1,33 @@
 {
-  "_comment": "Columns event-source writes outside the tables it creates, so a backend migration cannot rename, drop or retype them under the indexer. The same file is committed in the backend repo (test/cambiatus/shop/indexer_columns_test.exs). Tables with insert: true must also list every NOT NULL column without a default. actions/validators: setactgroup (R2.1) updates actions and deletes validators by action_id.",
+  "_comment": "Columns event-source writes outside the tables it creates, so a backend migration cannot rename, drop or retype them under the indexer. The same file is committed in the backend repo (test/cambiatus/shop/indexer_columns_test.exs). Tables with insert: true must also list every NOT NULL column without a default. actions/validators: setactgroup (R2.1) updates actions and deletes validators by action_id; upsertAction writes actions.effective_closed. last_tx/last_eos_account: provenance written by upsertAction, updateCommunity, upsertObjective and cancelClaim.",
   "actions": {
     "insert": false,
     "columns": {
       "validator_role": "character varying",
       "validator_role_seq": "bigint",
       "validator_role_block": "integer",
+      "effective_closed": "boolean",
+      "last_tx": "character varying",
+      "last_eos_account": "character varying"
+    }
+  },
+  "claims": {
+    "insert": false,
+    "columns": {
+      "last_tx": "character varying",
+      "last_eos_account": "character varying"
+    }
+  },
+  "communities": {
+    "insert": false,
+    "columns": {
+      "last_tx": "character varying",
+      "last_eos_account": "character varying"
+    }
+  },
+  "objectives": {
+    "insert": false,
+    "columns": {
       "last_tx": "character varying",
       "last_eos_account": "character varying"
     }
